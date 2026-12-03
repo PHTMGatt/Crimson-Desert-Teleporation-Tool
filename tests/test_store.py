@@ -1,6 +1,10 @@
 """WaypointStore: persistence, community CSV parsing, submit URL."""
 
+import json
+
 import pytest
+
+import conftest
 
 
 class Resp:
@@ -104,9 +108,14 @@ def test_submit_url_is_encoded(mod, monkeypatch):
 # Known bugs from the plan. xfail(strict): when the bug is fixed these flip
 # to XPASS and fail loudly, so the marker gets removed on purpose.
 
-@pytest.mark.xfail(strict=True,
-                   reason="plan #8 / P3: corrupt file silently replaced")
-def test_corrupt_waypoint_file_is_not_overwritten(mod, data_dir):
+def _old_versions_xfail(mod, request, reason):
+    if mod.__name__ != "cdt23":
+        request.applymarker(pytest.mark.xfail(
+            strict=True, reason=reason + "; fixed in the v2.3 working copy"))
+
+
+def test_corrupt_waypoint_file_is_not_overwritten(mod, data_dir, request):
+    _old_versions_xfail(mod, request, "plan #8 / P3: corrupt file silently replaced")
     f = data_dir / "cd_waypoints.json"
     f.write_text('[{"name": "precious", "absX": 1', encoding="utf-8")
     s = mod.WaypointStore()
@@ -117,13 +126,68 @@ def test_corrupt_waypoint_file_is_not_overwritten(mod, data_dir):
     assert kept          # the corrupt original must survive somewhere
 
 
-@pytest.mark.xfail(strict=True,
-                   reason="plan #9 / P3: community coords not validated")
 @pytest.mark.parametrize("bad", ["nan", "inf", "1e30"])
 def test_fetch_shared_rejects_non_finite_or_huge_coords(mod, monkeypatch,
-                                                        bad):
+                                                        bad, request):
+    _old_versions_xfail(mod, request, "plan #9 / P3: community coords not validated")
     fake_urlopen(monkeypatch, mod,
                  f"h\nt,Evil,{bad},0,0\nt,Good,10,10,10\n")
     s = mod.WaypointStore()
     s.fetch_shared()
     assert [w["name"] for w in s.shared] == ["Good"]
+
+
+# v2.3 only: guards added with the P3 fixes above.
+
+def test_v23_unreadable_file_is_kept_and_reported(data_dir):
+    mod = conftest.cdt23
+    f = data_dir / "cd_waypoints.json"
+    f.write_text('{"not": "a list"}', encoding="utf-8")
+    s = mod.WaypointStore()
+    s.load()
+    assert s.local == [] and s.load_error
+    backups = list(data_dir.glob("cd_waypoints.json.unreadable-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == '{"not": "a list"}'
+    assert str(backups[0]) in s.load_error
+
+
+def test_v23_no_backup_means_no_save(data_dir, monkeypatch):
+    mod = conftest.cdt23
+    f = data_dir / "cd_waypoints.json"
+    f.write_text('[{"name": "precious"', encoding="utf-8")
+
+    def no_copy(*_a, **_k):
+        raise OSError("disk full")
+    monkeypatch.setattr(mod.shutil, "copy2", no_copy)
+    s = mod.WaypointStore()
+    s.load()
+    s.add("new", 1, 2, 3)
+    assert f.read_text(encoding="utf-8") == '[{"name": "precious"'
+    assert "disk full" in s.load_error
+
+
+def test_v23_failed_save_leaves_the_old_list(data_dir, monkeypatch):
+    mod = conftest.cdt23
+    s = mod.WaypointStore()
+    s.add("first", 1, 2, 3)
+    f = data_dir / "cd_waypoints.json"
+    before = f.read_text(encoding="utf-8")
+
+    def crash(*_a, **_k):
+        raise OSError("power cut")
+    monkeypatch.setattr(mod.json, "dump", crash)
+    with pytest.raises(OSError):
+        s.add("second", 4, 5, 6)
+    assert f.read_text(encoding="utf-8") == before
+    assert [w["name"] for w in json.loads(before)] == ["first"]
+    assert not (data_dir / "cd_waypoints.json.tmp").exists()
+
+
+@pytest.mark.parametrize("v,ok", [
+    (0.0, True), (-12127.1, True), (1_000_000.0, True), (-1_000_000.0, True),
+    (1_000_000.1, False), (float("nan"), False), (float("inf"), False),
+    (float("-inf"), False), ("12", False), (None, False),
+])
+def test_v23_coord_ok(v, ok):
+    assert conftest.cdt23._coord_ok(v) is ok

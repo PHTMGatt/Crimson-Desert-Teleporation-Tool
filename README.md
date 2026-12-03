@@ -10,10 +10,11 @@ Prebuilt Windows binaries and source bundles are attached to each [GitHub Releas
 
 ## v2.3 working copy (fork, in progress, NOT tested in game)
 
-`v2.3/` is the P2 working copy, a copy of v2.2 with two behavior changes. `v2.2/` stays exactly as it was until the in-game test below passes. Use v2.2 to play.
+`v2.3/` is the P2 working copy, a copy of v2.2 with these changes. `v2.2/` stays exactly as it was until the in-game test below passes. Use v2.2 to play.
 
 - **F6 with Advanced on** saves where you stand, same as the Save Position button. Before, it showed a "Save Disabled" popup and did nothing, and Advanced is on by default.
 - **Hotkeys only fire while the game (or this tool) is focused**, so typing in a browser cannot teleport you. To switch it off, untick *Only while the game is focused* in the Hotkeys card (saved as `hotkeys_focus_only`).
+- **Safer waypoints (plan #8, #9).** Waypoint names on the map are shown as plain text, so a community name can't run as code in the map window. Community waypoints with broken coordinates (NaN, infinity, or past +-1,000,000) are skipped, and the Add Waypoint dialog refuses them too. If `cd_waypoints.json` can't be read, a copy is kept as `cd_waypoints.json.unreadable-<time>` before anything is saved, and a popup says where; saves go through a temp file so a crash mid-save can't empty the list.
 - Hook bytes are identical to v2.2 (a snapshot test checks this). The health hook is still off.
 
 Folders `v1.0.1` to `v2.1.7` moved to `legacy/` with nothing deleted. Upstream still has them too.

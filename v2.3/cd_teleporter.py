@@ -26,6 +26,8 @@ import struct
 import os
 import sys
 import json
+import math
+import shutil
 import time
 import atexit
 import re
@@ -84,6 +86,13 @@ if _is_main_run():
 PROCESS_NAME = "CrimsonDesert.exe"
 SAVE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "CD_Teleport")
 SAVE_FILE = os.path.join(SAVE_DIR, "cd_waypoints.json")
+# Known world coordinates stay within about +-13,000; anything past this,
+# or NaN/inf, would send the player into the void.
+COORD_LIMIT = 1_000_000.0
+
+
+def _coord_ok(v):
+    return isinstance(v, (int, float)) and math.isfinite(v) and abs(v) <= COORD_LIMIT
 
 # Google Sheets integration (from CE table)
 SHARED_CSV_URL = (
@@ -914,6 +923,8 @@ class WaypointStore:
     def __init__(self):
         self.local: list[dict] = []
         self.shared: list[dict] = []
+        self.load_error = None      # message for the UI when the file was unreadable
+        self._save_blocked = False  # True if an unreadable file could not be backed up
         os.makedirs(SAVE_DIR, exist_ok=True)
 
     def load(self):
@@ -921,13 +932,39 @@ class WaypointStore:
             return
         try:
             with open(SAVE_FILE, 'r', encoding='utf-8') as f:
-                self.local = json.load(f)
-        except Exception:
+                data = json.load(f)
+            if not isinstance(data, list):
+                raise ValueError("not a list of waypoints")
+            self.local = data
+        except Exception as e:
+            # The next save would replace the unreadable file, so keep a copy first.
             self.local = []
+            backup = f"{SAVE_FILE}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}"
+            try:
+                shutil.copy2(SAVE_FILE, backup)
+                self.load_error = (f"Your waypoint file could not be read ({e}).\n\n"
+                                   f"A copy was kept as:\n{backup}")
+            except OSError as copy_err:
+                self._save_blocked = True
+                self.load_error = (f"Your waypoint file could not be read ({e}) and could not "
+                                   f"be backed up ({copy_err}).\n\nNew waypoints will not be "
+                                   f"saved this session, so the file is left as it is:\n{SAVE_FILE}")
 
     def save(self):
-        with open(SAVE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(self.local, f, indent=2, ensure_ascii=False)
+        if self._save_blocked:
+            return
+        # Write a temp file and swap it in, so a crash mid-write can't corrupt the list.
+        tmp = SAVE_FILE + '.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.local, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, SAVE_FILE)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def add(self, name, x, y, z):
         self.local.append({"name": name, "absX": x, "absY": y, "absZ": z})
@@ -976,14 +1013,12 @@ class WaypointStore:
                 m = re.match(r'^[^,]*,([^,]+),([^,]+),([^,]+),([^,]+)', line)
             if m:
                 try:
-                    self.shared.append({
-                        "name": m.group(1),
-                        "absX": float(m.group(2)),
-                        "absY": float(m.group(3)),
-                        "absZ": float(m.group(4)),
-                    })
+                    x, y, z = (float(m.group(i)) for i in (2, 3, 4))
                 except ValueError:
-                    pass
+                    continue
+                # Anyone can post to the sheet: skip NaN, inf and out-of-world values.
+                if all(_coord_ok(v) for v in (x, y, z)):
+                    self.shared.append({"name": m.group(1), "absX": x, "absY": y, "absZ": z})
 
         if not self.shared:
             return False, "No waypoints found in the spreadsheet."
@@ -1291,7 +1326,8 @@ MAPGENIE_INJECT_JS = r"""
                     + 'background:#f9e2af;border:1px solid #b0a088;border-radius:50%;'
                     + 'pointer-events:auto;"></div>'
                     + '<div style="position:absolute;left:0;top:-20px;color:#f9e2af;font:12px Segoe UI,sans-serif;'
-                    + 'text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none;">' + (wp.name || '') + '</div>';
+                    + 'text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none;"></div>';
+                el.children[1].textContent = wp.name || '';  // names are text, never markup
                 (function(idx) {
                     el.addEventListener('click', function(e) {
                         e.stopPropagation();
@@ -1324,7 +1360,8 @@ MAPGENIE_INJECT_JS = r"""
                     + 'background:#a8d4f0;border:1px solid #7ab8d9;border-radius:50%;'
                     + 'pointer-events:auto;"></div>'
                     + '<div style="position:absolute;left:0;top:-18px;color:#a8d4f0;font:12px Segoe UI,sans-serif;'
-                    + 'text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none;">' + (wp.name || '') + '</div>';
+                    + 'text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none;"></div>';
+                el.children[1].textContent = wp.name || '';  // names are text, never markup
                 (function(idx) {
                     el.addEventListener('click', function(e) {
                         e.stopPropagation();
@@ -2003,6 +2040,8 @@ class TeleporterApp(tk.Tk):
         self.after(100, self._auto_attach)
         self.after(50, self._poll)
         self.after(500, self._fetch_shared_silent)
+        if self.waypoints.load_error:
+            self.after(300, lambda: self._themed_msgbox("Waypoints", self.waypoints.load_error))
 
     def _save_hotkey_settings(self):
         settings = _load_settings()
@@ -3318,6 +3357,9 @@ class TeleporterApp(tk.Tk):
                 return
             if x == 0 or y == 0 or z == 0:
                 self.bottom_var.set("Coordinates cannot be 0.")
+                return
+            if not all(_coord_ok(v) for v in (x, y, z)):
+                self.bottom_var.set("Coordinates must be numbers between -1,000,000 and 1,000,000.")
                 return
             name = name_entry.get().strip()
             if not name:
